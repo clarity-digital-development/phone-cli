@@ -6,7 +6,8 @@
 use std::fmt::Write as _;
 
 use lusor_drivers::adb::{
-    adb_recovery_steps, classify_apple_device, AdbClient, AdbError, DeviceOs, FormFactor,
+    adb_recovery_steps, classify_apple_device, find_adb_executable, AdbClient, AdbError, DeviceOs,
+    FormFactor,
 };
 use lusor_drivers::wda::WdaStatus;
 use lusor_ios_native::same_udid;
@@ -20,8 +21,7 @@ use crate::cloud::{
 };
 use crate::direct_adb::{direct_adb_env_enabled, probe_direct_adb_doctor, DirectAdbDoctorReport};
 use crate::ios_native::{
-    find_executable_on_path, probe_wda_ready, resolve_wda_url, IosNativeBackend, NativeIosDriver,
-    WdaIosAdapter,
+    probe_wda_ready, resolve_wda_url, IosNativeBackend, NativeIosDriver, WdaIosAdapter,
 };
 use crate::macos::{is_macos_host, not_supported_on_host_error, probe_macos_doctor};
 use crate::output::{CliError, CommandOutput, EXIT_OK, EXIT_RUNTIME};
@@ -346,7 +346,7 @@ fn run_macos_checks() -> (bool, Vec<DoctorCheck>, serde_json::Value) {
 fn run_android_checks(global: &GlobalOptions) -> (bool, Vec<DoctorCheck>, serde_json::Value) {
     let mut checks = Vec::new();
     let prefer_direct = global.direct_adb || direct_adb_env_enabled();
-    let adb_on_path = find_executable_on_path("adb").is_some();
+    let adb_on_path = find_adb_executable().is_some();
     let direct_report = probe_direct_adb_doctor();
     let direct_active = prefer_direct || !adb_on_path;
 

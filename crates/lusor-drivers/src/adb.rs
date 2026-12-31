@@ -640,7 +640,7 @@ pub fn adb_recovery_steps(devices: &[AdbDevice]) -> Vec<&'static str> {
 pub fn parse_adb_devices(stdout: &str) -> Vec<AdbDevice> {
     let mut devices = Vec::new();
     for line in stdout.lines() {
-        let trimmed = line.trim();
+        let trimmed = line.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
         if trimmed.is_empty() || trimmed.starts_with("List of devices") || trimmed.starts_with('*')
         {
             continue;
@@ -1590,10 +1590,137 @@ fn run_command_with_timeout(
     })
 }
 
+fn is_executable_file(path: &std::path::Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+#[cfg(not(windows))]
+fn wsl_windows_user_root_under(
+    mnt_root: &std::path::Path,
+    dir: &std::path::Path,
+) -> Option<std::path::PathBuf> {
+    use std::path::Component;
+
+    let rel = dir.strip_prefix(mnt_root).ok()?;
+    let mut comps = rel.components();
+    let Component::Normal(drive) = comps.next()? else {
+        return None;
+    };
+    let drive_str = drive.to_str()?;
+    if drive_str.len() != 1 || !drive_str.as_bytes()[0].is_ascii_alphabetic() {
+        return None;
+    }
+    let Component::Normal(users_dir) = comps.next()? else {
+        return None;
+    };
+    if !users_dir.to_str()?.eq_ignore_ascii_case("Users") {
+        return None;
+    }
+    let Component::Normal(user) = comps.next()? else {
+        return None;
+    };
+    let user_str = user.to_str()?;
+    if user_str.is_empty()
+        || ["public", "default", "default user", "all users"]
+            .iter()
+            .any(|skip| user_str.eq_ignore_ascii_case(skip))
+    {
+        return None;
+    }
+    Some(mnt_root.join(drive).join(users_dir).join(user))
+}
+
+fn find_adb_executable_with_roots(
+    path_var: Option<&std::ffi::OsStr>,
+    #[cfg_attr(windows, allow(unused_variables))] wsl_mnt_root: &std::path::Path,
+) -> Option<(std::path::PathBuf, bool)> {
+    let paths = path_var?;
+    let primary_names: &[&str] = if cfg!(windows) {
+        &["adb.exe", "adb"]
+    } else {
+        &["adb"]
+    };
+    for dir in std::env::split_paths(paths) {
+        for name in primary_names {
+            let candidate = dir.join(name);
+            if is_executable_file(&candidate) {
+                return Some((candidate, true));
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        for dir in std::env::split_paths(paths) {
+            let candidate = dir.join("adb.exe");
+            if is_executable_file(&candidate) {
+                return Some((candidate, false));
+            }
+        }
+
+        let mut seen_roots = HashSet::new();
+        for dir in std::env::split_paths(paths) {
+            let Some(user_root) = wsl_windows_user_root_under(wsl_mnt_root, &dir) else {
+                continue;
+            };
+            if !seen_roots.insert(user_root.clone()) {
+                continue;
+            }
+            let candidate = user_root
+                .join("AppData")
+                .join("Local")
+                .join("Android")
+                .join("Sdk")
+                .join("platform-tools")
+                .join("adb.exe");
+            if is_executable_file(&candidate) {
+                return Some((candidate, false));
+            }
+        }
+    }
+
+    None
+}
+
+/// Locates the `adb` executable on `PATH`, falling back on WSL2 to `adb.exe` on `PATH` or the
+/// active Windows user's default Android Studio SDK `platform-tools` directory.
+#[must_use]
+pub fn find_adb_executable() -> Option<std::path::PathBuf> {
+    find_adb_executable_with_roots(
+        std::env::var_os("PATH").as_deref(),
+        std::path::Path::new("/mnt"),
+    )
+    .map(|(path, _)| path)
+}
+
+fn resolve_default_adb_path() -> String {
+    match find_adb_executable_with_roots(
+        std::env::var_os("PATH").as_deref(),
+        std::path::Path::new("/mnt"),
+    ) {
+        Some((_, true)) | None => "adb".to_string(),
+        Some((path, false)) => path.to_string_lossy().into_owned(),
+    }
+}
+
 /// Fixed-argument wrapper around the local `adb` binary.
 #[derive(Debug, Clone)]
 pub struct AdbClient {
-    adb_path: String,
+    adb_path: Option<String>,
     serial: Option<String>,
     timeout: Duration,
     sdk_level: OnceLock<Option<u32>>,
@@ -1628,7 +1755,7 @@ impl AdbClient {
     #[must_use]
     pub fn new(serial: impl Into<String>) -> Self {
         Self {
-            adb_path: "adb".to_string(),
+            adb_path: None,
             serial: Some(serial.into()),
             timeout: DEFAULT_ADB_TIMEOUT,
             sdk_level: OnceLock::new(),
@@ -1639,7 +1766,7 @@ impl AdbClient {
     #[must_use]
     pub fn global() -> Self {
         Self {
-            adb_path: "adb".to_string(),
+            adb_path: None,
             serial: None,
             timeout: DEFAULT_ADB_TIMEOUT,
             sdk_level: OnceLock::new(),
@@ -1649,8 +1776,14 @@ impl AdbClient {
     /// Overrides the `adb` binary path (for testing or custom SDK paths).
     #[must_use]
     pub fn with_adb_path(mut self, adb_path: impl Into<String>) -> Self {
-        self.adb_path = adb_path.into();
+        self.adb_path = Some(adb_path.into());
         self
+    }
+
+    fn effective_adb_path(&self) -> String {
+        self.adb_path
+            .clone()
+            .unwrap_or_else(resolve_default_adb_path)
     }
 
     /// Overrides the per-command timeout applied to blocking `adb` invocations.
@@ -1672,7 +1805,8 @@ impl AdbClient {
         label: &str,
         timeout: Duration,
     ) -> Result<Output, AdbError> {
-        let mut cmd = Command::new(&self.adb_path);
+        let adb_path = self.effective_adb_path();
+        let mut cmd = Command::new(&adb_path);
         if let Some(serial) = &self.serial {
             cmd.arg("-s").arg(serial);
         }
@@ -1718,7 +1852,8 @@ impl AdbClient {
     /// Returns [`AdbError::NotFound`] if `adb` is missing, [`AdbError::TimedOut`] if the
     /// command exceeds its timeout, or [`AdbError::CommandFailed`] if `adb devices -l` fails.
     pub fn list_devices(&self) -> Result<Vec<AdbDevice>, AdbError> {
-        let mut cmd = Command::new(&self.adb_path);
+        let adb_path = self.effective_adb_path();
+        let mut cmd = Command::new(&adb_path);
         cmd.args(["devices", "-l"]);
         let output = run_command_with_timeout(&mut cmd, "devices -l", self.timeout)?;
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -1760,13 +1895,15 @@ impl AdbClient {
     /// Returns [`AdbError::NotFound`], [`AdbError::TimedOut`], or [`AdbError::CommandFailed`]
     /// if `adb devices -l` fails.
     pub fn list_devices_detailed(&self) -> Result<Vec<AdbDevice>, AdbError> {
-        let mut devices = self.list_devices()?;
+        let adb_path = self.effective_adb_path();
+        let resolved = self.clone().with_adb_path(adb_path.clone());
+        let mut devices = resolved.list_devices()?;
         for dev in &mut devices {
             if !dev.state.is_authorized() {
                 continue;
             }
             let client = Self::new(dev.serial.clone())
-                .with_adb_path(self.adb_path.clone())
+                .with_adb_path(adb_path.clone())
                 .with_timeout(self.timeout);
             if let Some((form_factor, device_os)) = client.probe_form_factor() {
                 dev.form_factor = Some(form_factor);
@@ -2693,7 +2830,8 @@ impl AdbClient {
     /// command exceeds its timeout, [`AdbError::CommandFailed`] if `adb version` exits
     /// non-zero, or [`AdbError::Parse`] if output is empty.
     pub fn adb_version(&self) -> Result<String, AdbError> {
-        let mut cmd = Command::new(&self.adb_path);
+        let adb_path = self.effective_adb_path();
+        let mut cmd = Command::new(&adb_path);
         cmd.arg("version");
         let output = run_command_with_timeout(&mut cmd, "version", self.timeout)?;
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -2721,7 +2859,7 @@ impl AdbClient {
     #[must_use]
     pub fn probe_device(&self, dev: &AdbDevice) -> AndroidDeviceProbe {
         let device_client = Self::new(dev.serial.clone())
-            .with_adb_path(self.adb_path.clone())
+            .with_adb_path(self.effective_adb_path())
             .with_timeout(self.timeout);
 
         let (form_factor, device_os) = match (dev.form_factor, dev.device_os) {
@@ -2805,13 +2943,14 @@ impl AdbClient {
     /// authorized, and `capture_ui` succeeds.
     #[must_use]
     pub fn doctor_android(&self, target_serial: Option<&str>) -> AndroidDoctorReport {
-        let adb_version = match self.adb_version() {
+        let client = self.clone().with_adb_path(self.effective_adb_path());
+        let adb_version = match client.adb_version() {
             Ok(version) => Some(version),
             Err(AdbError::NotFound) => return missing_adb_doctor_report(),
             Err(_) => None,
         };
 
-        let devices = match self.list_devices() {
+        let devices = match client.list_devices() {
             Ok(devices) => devices,
             Err(AdbError::NotFound) => return missing_adb_doctor_report(),
             Err(err) => {
@@ -2887,7 +3026,7 @@ impl AdbClient {
 
         let (ok, device_probe, summary, fix) = match selected {
             Ok(dev) => {
-                let probe = self.probe_device(dev);
+                let probe = client.probe_device(dev);
                 let (ok, summary, fix) = format_probe_outcome(&probe);
                 (ok, Some(probe), summary, fix)
             }
@@ -5214,5 +5353,140 @@ exit 0"#,
             ]
         );
         assert!(!logged.contains("media_session"), "{logged}");
+    }
+
+    #[test]
+    fn parses_wsl2_adb_exe_crlf_and_bom_output() {
+        let crlf_devices = concat!(
+            "\u{feff}* daemon not running; starting now at tcp:5037\r\n",
+            "* daemon started successfully\r\n",
+            "List of devices attached\r\n",
+            "emulator-5554          device product:sdk_gphone64_x86_64 model:sdk_gphone64_x86_64 device:emu64xa transport_id:1\r\n",
+            "\r\n",
+        );
+        let devices = parse_adb_devices(crlf_devices);
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].serial, "emulator-5554");
+        assert_eq!(devices[0].state, AdbDeviceState::Device);
+        assert_eq!(devices[0].connection, AdbConnection::Emulator);
+        assert_eq!(devices[0].model.as_deref(), Some("sdk_gphone64_x86_64"));
+        assert_eq!(devices[0].transport_id.as_deref(), Some("1"));
+
+        let bom_header_only = "\u{feff}List of devices attached\r\n\r\n";
+        assert!(parse_adb_devices(bom_header_only).is_empty());
+
+        let probe_crlf = "ch=emulator\r\nmf=Google\r\nmd=sdk_gphone64_x86_64\r\nfeature:android.hardware.faketouch\r\n";
+        assert_eq!(
+            parse_android_form_factor_probe(probe_crlf),
+            Some((FormFactor::Phone, DeviceOs::Android))
+        );
+        assert_eq!(parse_android_sdk_level("35\r\n"), Some(35));
+        assert_eq!(
+            parse_wm_size("Physical size: 1080x2400\r\n"),
+            Some(ScreenSize::new(1080, 2400))
+        );
+        assert!(parse_pm_path_installed(
+            "package:/data/app/com.resy.android/base.apk\r\n"
+        ));
+        assert_eq!(
+            parse_resolved_launcher_activity(
+                "priority=0 preferredOrder=0\r\ncom.resy.android/.MainActivity\r\n",
+                "com.resy.android"
+            )
+            .as_deref(),
+            Some(".MainActivity")
+        );
+    }
+
+    #[cfg(unix)]
+    fn write_named_stub(
+        dir: &std::path::Path,
+        file_name: &str,
+        script_body: &str,
+    ) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(dir).expect("create stub dir");
+        let path = dir.join(file_name);
+        let full = format!("#!/bin/sh\n{script_body}\n");
+        let _guard = STUB_ADB_EXEC_LOCK
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::fs::write(&path, full).expect("write named stub");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod named stub");
+        path
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolves_adb_exe_from_wsl2_path_and_windows_user_sdk() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mnt_root = tmp.path().join("mnt");
+        let empty_bin = tmp.path().join("empty-bin");
+        std::fs::create_dir_all(&empty_bin).expect("empty bin");
+
+        // 1. Isolated empty PATH returns None without host leakage.
+        assert!(find_adb_executable_with_roots(Some(empty_bin.as_os_str()), &mnt_root).is_none());
+
+        // 2. WSL2 Windows user entry on PATH discovers default Windows Android Studio SDK adb.exe.
+        let win_apps = mnt_root
+            .join("c")
+            .join("Users")
+            .join("alice")
+            .join("AppData")
+            .join("Local")
+            .join("Microsoft")
+            .join("WindowsApps");
+        std::fs::create_dir_all(&win_apps).expect("win apps");
+        let win_sdk_pt = mnt_root
+            .join("c")
+            .join("Users")
+            .join("alice")
+            .join("AppData")
+            .join("Local")
+            .join("Android")
+            .join("Sdk")
+            .join("platform-tools");
+        let win_sdk_adb = write_named_stub(
+            &win_sdk_pt,
+            "adb.exe",
+            r"printf 'List of devices attached\r\nemulator-5554\tdevice model:sdk_gphone64_x86_64 transport_id:1\r\n\r\n'",
+        );
+        let wsl_path = std::env::join_paths([&empty_bin, &win_apps]).expect("join paths");
+        let (resolved_wsl_sdk, is_primary) =
+            find_adb_executable_with_roots(Some(wsl_path.as_os_str()), &mnt_root)
+                .expect("find wsl sdk adb.exe");
+        assert!(!is_primary);
+        assert_eq!(resolved_wsl_sdk, win_sdk_adb);
+
+        let devs = AdbClient::global()
+            .with_adb_path(resolved_wsl_sdk.display().to_string())
+            .list_devices()
+            .expect("list devices via CRLF adb.exe stub");
+        assert_eq!(devs.len(), 1);
+        assert_eq!(devs[0].serial, "emulator-5554");
+        assert_eq!(devs[0].state, AdbDeviceState::Device);
+
+        // 3. adb.exe directly on PATH takes precedence over the default Windows user SDK scan.
+        let path_exe_dir = tmp.path().join("path-exe");
+        let path_adb_exe = write_named_stub(&path_exe_dir, "adb.exe", "exit 0");
+        let path_with_exe =
+            std::env::join_paths([&path_exe_dir, &win_apps]).expect("join exe paths");
+        let (resolved_exe, is_primary_exe) =
+            find_adb_executable_with_roots(Some(path_with_exe.as_os_str()), &mnt_root)
+                .expect("find path adb.exe");
+        assert!(!is_primary_exe);
+        assert_eq!(resolved_exe, path_adb_exe);
+
+        // 4. Native Linux `adb` on PATH wins over everything and marks primary.
+        let native_dir = tmp.path().join("native-bin");
+        let native_adb = write_named_stub(&native_dir, "adb", "exit 0");
+        let path_with_native =
+            std::env::join_paths([&native_dir, &path_exe_dir, &win_apps]).expect("join native");
+        let (resolved_native, is_primary_native) =
+            find_adb_executable_with_roots(Some(path_with_native.as_os_str()), &mnt_root)
+                .expect("find native adb");
+        assert!(is_primary_native);
+        assert_eq!(resolved_native, native_adb);
     }
 }

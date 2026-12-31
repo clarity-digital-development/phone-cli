@@ -11,9 +11,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use lusor_drivers::adb::{
     android_keycode_for_name, android_keycode_for_press_key, android_media_session_dispatch_cmd,
-    android_permission_prompt_type_error, classify_apple_device, validate_android_text,
-    validate_open_url, validate_text, AdbClient, AdbConnection, AdbDevice, AdbDeviceState,
-    AdbError, DeviceOs as DriverDeviceOs, FormFactor,
+    android_permission_prompt_type_error, classify_apple_device, find_adb_executable,
+    validate_android_text, validate_open_url, validate_text, AdbClient, AdbConnection, AdbDevice,
+    AdbDeviceState, AdbError, DeviceOs as DriverDeviceOs, FormFactor,
 };
 use lusor_drivers::humanize::{
     plan_host_swipe_catch, plan_humanized_swipe, plan_humanized_tap, plan_humanized_type,
@@ -55,9 +55,9 @@ use crate::direct_adb::{
     AdbKeyPair, DirectAdbError, DirectAdbSession, DirectUsbAdbDevice, DirectUsbReadiness,
 };
 use crate::ios_native::{
-    find_executable_on_path, ios_device_from_remote_record, probe_wda_ready,
-    resolve_ios_app_target, resolve_ios_host, resolve_wda_url, InProcessIosNativeDriver,
-    IosDeviceInfo, IosNativeBackend, NativeIosDriver, WdaIosAdapter,
+    ios_device_from_remote_record, probe_wda_ready, resolve_ios_app_target, resolve_ios_host,
+    resolve_wda_url, InProcessIosNativeDriver, IosDeviceInfo, IosNativeBackend, NativeIosDriver,
+    WdaIosAdapter,
 };
 use crate::lease::{
     enforce_default_device_lease, enforce_default_device_lease_nonblocking,
@@ -2481,7 +2481,7 @@ pub fn run_local_devices(global: &GlobalOptions) -> Result<CommandOutput, CliErr
     let usbmux_scope = (effective_ios_host.is_none())
         .then(|| EmbeddedUsbmuxScope::maybe_activate(global.embedded_usbmuxd));
     let prefer_direct = prefer_direct_adb_mode(global.direct_adb);
-    let adb_on_path = find_executable_on_path("adb").is_some();
+    let adb_on_path = find_adb_executable().is_some();
     let direct_report = probe_direct_adb_doctor();
     let devices = discover_local_devices_with_transport(
         global.platform,
@@ -3720,9 +3720,7 @@ fn resolve_android_target(
     prefer_direct_adb: bool,
 ) -> Result<ResolvedLocalTarget, CliError> {
     if let Some(query) = explicit {
-        if is_wireless_adb_target(query)
-            && (prefer_direct_adb || find_executable_on_path("adb").is_none())
-        {
+        if is_wireless_adb_target(query) && (prefer_direct_adb || find_adb_executable().is_none()) {
             return Ok(ResolvedLocalTarget::Android {
                 serial: query.trim().to_string(),
                 direct_adb: true,
@@ -4185,7 +4183,7 @@ fn resolve_auto_target(
 
     if let Some(query) = explicit {
         if is_wireless_adb_target(query)
-            && (prefer_direct_adb || find_executable_on_path("adb").is_none())
+            && (prefer_direct_adb || find_adb_executable().is_none())
             && !adb_list.iter().any(|d| d.serial == query)
         {
             return Ok(ResolvedLocalTarget::Android {
